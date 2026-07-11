@@ -2,8 +2,6 @@
 
 Unified Backblaze B2 client. Combines uploads with retry logic, bucket-aware downloads, deletion, existence checks, and authorized-URL generation into a single `B2Client` class.
 
-Extracted from the duplicated `B2Service` (backend) and `B2Uploader` (worker) implementations in autovod.ai so both projects can share one library.
-
 ## Install
 
 As a git dependency with uv:
