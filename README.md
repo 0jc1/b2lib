@@ -37,14 +37,14 @@ client = B2Client(
 
 # Upload (retries with exponential backoff; multipart handled by the SDK)
 result = client.upload_file("/tmp/video.mp4", "vods/1/video.mp4")
-# {'file_name': ..., 'file_path': 'b2://autovod1/vods/1/video.mp4',
+# {'file_name': ..., 'file_path': 'b2://example/vods/1/video.mp4',
 #  'file_size': ..., 'file_id': ...}
 
 # All read operations accept either a full b2://bucket/key URI or a
 # relative key. URIs are routed to the bucket they name, so files keep
 # working even if the configured default bucket changes.
-client.file_exists("b2://autovod1/vods/1/video.mp4")
-client.download_to_path("b2://autovod1/vods/1/video.mp4", "/tmp/out.mp4")
+client.file_exists("b2://example/vods/1/video.mp4")
+client.download_to_path("b2://example/vods/1/video.mp4", "/tmp/out.mp4")
 temp_path = client.download_to_temp("vods/1/video.mp4")   # caller cleans up
 data = client.download_bytes("vods/1/video.mp4")
 
@@ -54,7 +54,7 @@ client.get_scoped_download_url("vods/1/video.mp4", valid_duration_seconds=7200)
 client.get_authorized_download_url("vods/1/video.mp4")    # account-token variant
 
 # Deletion
-client.delete_by_path("b2://autovod1/vods/1/video.mp4")   # all versions
+client.delete_by_path("b2://example/vods/1/video.mp4")   # all versions
 client.delete_file_version(file_id, file_name)            # single version by ID
 ```
 
@@ -63,8 +63,8 @@ Path helpers are also exported for code that manipulates `b2://` URIs directly:
 ```python
 from b2lib import is_b2_path, build_b2_uri, extract_b2_bucket, strip_b2_prefix
 
-extract_b2_bucket("b2://autovod1/vods/1/video.mp4")   # 'autovod1'
-strip_b2_prefix("b2://autovod1/vods/1/video.mp4", "autovod1")  # 'vods/1/video.mp4'
+extract_b2_bucket("b2://example/vods/1/video.mp4")   # 'autovod1'
+strip_b2_prefix("b2://example/vods/1/video.mp4", "autovod1")  # 'vods/1/video.mp4'
 ```
 
 ### Singletons and concurrency
