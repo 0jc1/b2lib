@@ -25,8 +25,8 @@ def strip_b2_prefix(file_path: str, bucket_name: str) -> str:
     Returns the relative file name (key) within the bucket.
 
     Examples:
-        'b2://autovod1/downloads/1/video.mp4' -> 'downloads/1/video.mp4'
-        'downloads/1/video.mp4'               -> 'downloads/1/video.mp4'
+        'b2://example/downloads/1/video.mp4' -> 'downloads/1/video.mp4'
+        'downloads/1/video.mp4'              -> 'downloads/1/video.mp4'
     """
     full_prefix = f"{B2_PREFIX}{bucket_name}/"
     if file_path.startswith(full_prefix):
@@ -41,7 +41,7 @@ def strip_b2_prefix(file_path: str, bucket_name: str) -> str:
 def extract_b2_bucket(file_path: str) -> str | None:
     """Extract the bucket name from a ``b2://`` URI, or None for non-B2 paths.
 
-    A path like ``b2://autovod1/downloads/1/foo.mp4`` is the source of
+    A path like ``b2://example/downloads/1/foo.mp4`` is the source of
     truth for *which* bucket holds that object, independent of the
     currently configured default bucket. Callers use this to route reads
     to the original bucket so files don't disappear when the default
@@ -49,10 +49,10 @@ def extract_b2_bucket(file_path: str) -> str | None:
     misconfigured worker that wrote to the wrong bucket).
 
     Examples:
-        'b2://autovod1/downloads/1/video.mp4'   -> 'autovod1'
-        'b2://autovod-prod/clips/1/c.mp4'       -> 'autovod-prod'
-        'storage/vods/1/video.mp4'              -> None
-        'downloads/1/video.mp4'                 -> None
+        'b2://example/downloads/1/video.mp4' -> 'example'
+        'b2://example-archive/clips/1/c.mp4' -> 'example-archive'
+        'storage/vods/1/video.mp4'           -> None
+        'downloads/1/video.mp4'              -> None
     """
     if not file_path.startswith(B2_PREFIX):
         return None
