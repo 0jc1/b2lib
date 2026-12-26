@@ -1,32 +1,40 @@
 """Unified Backblaze B2 client.
 
-Combines upload (with retries), download, deletion, existence checks and
-authorized-URL generation into a single class. Credentials are passed
+Combines uploads (with retries, or in parts), downloads, download links,
+listing and deletion in a single class. Credentials are passed
 explicitly -- the library has no dependency on any application config.
 
 Bucket resolution
 -----------------
 File locations are stored as ``b2://<bucket>/<key>`` URIs. That bucket
 name is the source of truth for *where* the object lives -- independent
-of whatever default bucket the client was constructed with. Read
-operations (existence checks, download URLs, downloads, deletes by path)
-extract the bucket from the path and address that bucket directly.
-Uploads always go to the configured default bucket since new objects
-need a destination.
+of whatever default bucket the client was constructed with. Operations
+on existing files extract the bucket from the path and address that
+bucket directly. Uploads always go to the configured default bucket
+since new objects need a destination.
 
 This avoids the failure mode where flipping the configured bucket
 (dev/prod cutover, or fixing a mis-environed worker) makes every
 previously-stored row 404 even though the underlying object is still
 present in its original bucket.
+
+If the bucket a path names cannot be looked up, the operation raises. It
+never falls back to the default bucket, where the same key can be a
+different file.
 """
 
+import hashlib
+import io
 import logging
 import os
 import tempfile
 import time
-from typing import Any, Optional
+from collections.abc import Iterator
+from typing import Any, Protocol
+from urllib.parse import quote
 
 from b2sdk.v2 import B2Api, Bucket, InMemoryAccountInfo
+from b2sdk.v2.exception import FileNotPresent, InvalidAuthToken
 
 from b2lib.paths import build_b2_uri, extract_b2_bucket, strip_b2_prefix
 
@@ -34,6 +42,21 @@ logger = logging.getLogger("b2lib")
 
 DEFAULT_MAX_UPLOAD_RETRIES = 3
 DEFAULT_RETRY_DELAY_SECONDS = 10
+
+
+class TokenCache(Protocol):
+    """Where a `B2Client` may keep download tokens between calls.
+
+    Any object with these two methods works, such as a thin wrapper around
+    Redis. Errors raised here reach the caller, so a cache that can be
+    unavailable should treat that as a miss.
+    """
+
+    def get(self, key: str) -> str | None:
+        """Return the stored value, or ``None`` if there is none."""
+
+    def set(self, key: str, value: str, ttl: int) -> None:
+        """Keep *value* for *ttl* seconds."""
 
 
 class B2Client:
@@ -44,6 +67,8 @@ class B2Client:
         application_key: B2 application key.
         bucket_name: Default bucket for uploads and relative-key reads.
         realm: B2 realm to authorize against (default "production").
+        token_cache: Optional place to keep download tokens, so repeated
+            links to the same file skip a request to B2. See `TokenCache`.
     """
 
     def __init__(
@@ -52,6 +77,7 @@ class B2Client:
         application_key: str,
         bucket_name: str,
         realm: str = "production",
+        token_cache: TokenCache | None = None,
     ):
         if not key_id or not application_key:
             raise ValueError("B2 credentials (key_id, application_key) are required")
@@ -61,12 +87,13 @@ class B2Client:
         self._key_id = key_id
         self._application_key = application_key
         self._realm = realm
+        self._token_cache = token_cache
         self.bucket_name = bucket_name
 
         # Cache of `Bucket` SDK objects keyed by bucket name. Populated
         # lazily by `_resolve_bucket` when a path references a bucket
-        # other than the default. Keeps subsequent reads to the same
-        # alternate bucket from re-authenticating against the B2 API.
+        # other than the default, so later calls for the same bucket don't
+        # look it up again.
         self._bucket_cache: dict[str, Bucket] = {}
 
         try:
@@ -79,8 +106,8 @@ class B2Client:
             self.bucket = self.b2_api.get_bucket_by_name(bucket_name)
             self._bucket_cache[bucket_name] = self.bucket
             logger.info(f"B2Client connected to default bucket: {bucket_name}")
-        except Exception as e:
-            logger.error(f"Error initializing B2Client: {e}", exc_info=True)
+        except Exception:
+            logger.exception("Error initializing B2Client")
             raise
 
     # ==================== Path Helpers ====================
@@ -102,29 +129,17 @@ class B2Client:
         - For ``b2://<bucket>/<key>`` paths, look up that bucket (cached).
         - For relative keys (no ``b2://`` prefix), use the configured
           default bucket.
-        - If the SDK lookup fails (key revoked, bucket renamed, etc.),
-          log and fall back to the default so we still attempt the read.
+
+        Raises if the lookup fails. Using the default bucket instead could
+        read, or delete, a different file that has the same key.
         """
         bucket_name = extract_b2_bucket(file_path) or self.bucket_name
-        if bucket_name == self.bucket_name:
-            return self.bucket
-
-        cached = self._bucket_cache.get(bucket_name)
-        if cached is not None:
-            return cached
-
-        try:
+        bucket = self._bucket_cache.get(bucket_name)
+        if bucket is None:
             bucket = self.b2_api.get_bucket_by_name(bucket_name)
             self._bucket_cache[bucket_name] = bucket
             logger.info(f"B2Client resolved alternate bucket: {bucket_name}")
-            return bucket
-        except Exception as e:
-            logger.error(
-                f"Could not resolve B2 bucket '{bucket_name}' for path "
-                f"{file_path}: {e}. Falling back to default '{self.bucket_name}'.",
-                exc_info=True,
-            )
-            return self.bucket
+        return bucket
 
     def _create_upload_bucket(self) -> Bucket:
         """Create an isolated B2Api + bucket for a single upload.
@@ -156,92 +171,174 @@ class B2Client:
         bucket = self._resolve_bucket(file_path)
         return bucket.get_download_url(file_name)
 
-    def get_authorized_download_url(self, file_path: str, duration: int = 86400) -> str:
-        """
-        Generate a download URL authorized with the account auth token.
-
-        Note: the account token grants access to everything the
-        application key can reach, and its lifetime is managed by the
-        SDK (not *duration*). Prefer `get_scoped_download_url` when the
-        URL is handed to third parties.
-
-        Args:
-            file_path: File path in B2 (full b2:// URI or relative key)
-            duration: Kept for call-site compatibility; not enforced
-
-        Returns:
-            Full download URL with authorization token
-        """
-        file_name = self.parse_file_path(file_path)
-        bucket = self._resolve_bucket(file_path)
-
-        try:
-            download_url = bucket.get_download_url(file_name)
-
-            try:
-                auth_token = self.b2_api.account_info.get_account_auth_token()
-                if auth_token:
-                    return f"{download_url}?Authorization={auth_token}"
-            except Exception as e:
-                logger.error(f"Could not get auth token: {e}", exc_info=True)
-
-            return download_url
-
-        except Exception as e:
-            logger.error(f"Error generating download URL: {e}", exc_info=True)
-            raise
-
-    def get_scoped_download_url(
-        self, file_path: str, valid_duration_seconds: int = 3600 * 2
+    def get_authorized_download_url(
+        self,
+        file_path: str,
+        duration: int = 86400,
+        content_disposition: str | None = None,
     ) -> str:
         """
-        Get a download URL authorized with a per-file scoped token.
+        Get a download URL that works for private buckets until it expires.
+
+        The URL carries a token for this file only, never the account
+        token, so it can be handed to a browser. B2 matches tokens by
+        prefix: one for ``video.mp4`` also opens ``video.mp4.json``.
 
         Args:
             file_path: File path in B2 (full b2:// URI or relative key)
-            valid_duration_seconds: How long the URL should be valid
-                (default: 2 hours)
+            duration: Token validity in seconds (default: 24 hours; B2
+                allows up to 7 days). With a ``token_cache``, up to a
+                quarter of it (15 minutes at most) may already have passed.
+            content_disposition: Optional ``Content-Disposition`` to force
+                on the response, e.g. ``"attachment"`` to make a browser
+                save the file instead of playing it inline
 
         Returns:
-            Authorized download URL
+            Download URL with authorization token
+
+        Raises:
+            Exception: If B2 does not issue a token
         """
         file_name = self.parse_file_path(file_path)
         bucket = self._resolve_bucket(file_path)
-
-        auth_token = bucket.get_download_authorization(
-            file_name_prefix=file_name,
-            valid_duration_in_seconds=valid_duration_seconds,
+        auth_token = self._get_download_token(
+            bucket, file_name, duration, content_disposition
         )
-        download_url = bucket.get_download_url(file_name)
-        return f"{download_url}?Authorization={auth_token}"
 
-    # ==================== File Existence ====================
+        url = f"{bucket.get_download_url(file_name)}?Authorization={auth_token}"
+        if content_disposition:
+            url += f"&b2ContentDisposition={quote(content_disposition)}"
+        return url
+
+    def _get_download_token(
+        self,
+        bucket: Bucket,
+        file_name: str,
+        duration: int,
+        content_disposition: str | None,
+    ) -> str:
+        """Return a download token, from the cache if there is a recent one.
+
+        A token is cached for at most a quarter of its lifetime (capped at 15
+        minutes), so every URL handed out stays valid for at least 75% of the
+        requested duration.
+        """
+        reuse_for = min(duration // 4, 900)
+        if self._token_cache is None or reuse_for < 30:
+            return self._request_download_token(
+                bucket, file_name, duration, content_disposition
+            )
+
+        digest = hashlib.sha256(
+            f"{bucket.id_}|{file_name}|{duration}|{content_disposition or ''}".encode()
+        ).hexdigest()
+        key = f"b2dl:{digest}"
+        token = self._token_cache.get(key)
+        if not token:
+            token = self._request_download_token(
+                bucket, file_name, duration, content_disposition
+            )
+            self._token_cache.set(key, token, ttl=reuse_for)
+        return token
+
+    def _request_download_token(
+        self,
+        bucket: Bucket,
+        file_name: str,
+        duration: int,
+        content_disposition: str | None,
+    ) -> str:
+        """Ask B2 for a token that can download *file_name*.
+
+        When *content_disposition* is given it is signed **into** the
+        token. B2 rejects a request whose ``b2ContentDisposition`` query
+        parameter was not part of the authorization it was issued with,
+        and answers 401 -- which browsers render as a basic-auth
+        credential prompt rather than a download. ``b2sdk``'s
+        ``Bucket.get_download_authorization()`` does not expose the
+        parameter, so that case goes through the SDK's own HTTP layer
+        (keeping its retry/error handling) instead of the helper.
+        """
+        if not content_disposition:
+            return bucket.get_download_authorization(
+                file_name_prefix=file_name,
+                valid_duration_in_seconds=duration,
+            )
+
+        def request() -> str:
+            raw = self.b2_api.session.raw_api
+            account_info = self.b2_api.account_info
+            response = raw.b2_http.post_json_return_json(
+                f"{account_info.get_api_url()}/b2api/{raw.API_VERSION}"
+                "/b2_get_download_authorization",
+                {"Authorization": account_info.get_account_auth_token()},
+                {
+                    "bucketId": bucket.id_,
+                    "fileNamePrefix": file_name,
+                    "validDurationInSeconds": duration,
+                    "b2ContentDisposition": content_disposition,
+                },
+            )
+            return response["authorizationToken"]
+
+        try:
+            return request()
+        except InvalidAuthToken:
+            # The account token lasts 24 hours. The SDK renews it for its own
+            # calls, but this one bypasses that.
+            if not self.b2_api.session.authorize_automatically():
+                raise
+            return request()
+
+    # ==================== File Info ====================
 
     def file_exists(self, file_path: str) -> bool:
-        """Check whether a file exists in the bucket the path points to."""
+        """Check whether a file exists in the bucket the path points to.
+
+        Uses a HEAD request rather than a listing, which B2 bills higher
+        and rate-limits account-wide. API errors are raised so callers do
+        not treat a rate limit as a missing file.
+        """
         file_name = self.parse_file_path(file_path)
         bucket = self._resolve_bucket(file_path)
         try:
-            # Use folder_to_list_can_be_a_file so we can pass the full file path;
-            # the SDK will first check if it's an exact file match before listing.
-            for file_version, _ in bucket.ls(
-                folder_to_list=file_name,
-                folder_to_list_can_be_a_file=True,
-                recursive=False,
-                latest_only=True,
-            ):
-                if file_version.file_name == file_name:
-                    return True
+            bucket.get_file_info_by_name(file_name)
+            return True
+        except FileNotPresent:
             return False
-        except Exception as e:
-            logger.error(
-                f"Error checking B2 file existence for {file_name}: {e}", exc_info=True
-            )
-            return False
+
+    def get_file_size(self, file_path: str) -> int:
+        """Size in bytes of a stored file (one HEAD request, no download).
+
+        Raises:
+            b2sdk.v2.exception.FileNotPresent: If the file does not exist
+        """
+        file_name = self.parse_file_path(file_path)
+        bucket = self._resolve_bucket(file_path)
+        return bucket.get_file_info_by_name(file_name).size
+
+    def iter_file_names(self, folder: str = "") -> Iterator[str]:
+        """Yield the name of every visible file under *folder*.
+
+        Meant for bulk comparisons, where one listing replaces a HEAD per
+        file: a folder of N files costs about N / 10,000 calls. Hidden
+        files and unfinished large files are not returned. Errors
+        propagate -- a failed listing must never be read as "nothing is
+        there".
+
+        Args:
+            folder: Folder in B2 (full b2:// URI or relative key; default:
+                the whole default bucket)
+        """
+        bucket = self._resolve_bucket(folder)
+        for file_version, _ in bucket.ls(
+            folder_to_list=self.parse_file_path(folder), recursive=True
+        ):
+            yield file_version.file_name
 
     # ==================== File Deletion ====================
 
-    def delete_by_path(self, file_path: str) -> bool:
+    def delete_file(self, file_path: str) -> bool:
         """
         Delete all versions of a file from B2.
 
@@ -254,27 +351,20 @@ class B2Client:
         """
         file_name = self.parse_file_path(file_path)
         bucket = self._resolve_bucket(file_path)
-        # Narrow the listing to the parent folder so we don't scan the whole bucket
-        parent_dir = "/".join(file_name.split("/")[:-1]) if "/" in file_name else ""
 
         try:
             deleted = False
-            for file_version, _ in bucket.ls(
-                folder_to_list=parent_dir,
-                recursive=False,
-                latest_only=False,
-            ):
-                if file_version.file_name == file_name:
-                    self.b2_api.delete_file_version(
-                        file_version.id_, file_version.file_name
-                    )
-                    deleted = True
-                    logger.info(
-                        f"Deleted B2 file version: {file_name} ({file_version.id_})"
-                    )
+            for file_version in bucket.list_file_versions(file_name):
+                self.b2_api.delete_file_version(
+                    file_version.id_, file_version.file_name
+                )
+                deleted = True
+                logger.info(
+                    f"Deleted B2 file version: {file_name} ({file_version.id_})"
+                )
             return deleted
-        except Exception as e:
-            logger.error(f"Error deleting B2 file {file_name}: {e}", exc_info=True)
+        except Exception:
+            logger.exception(f"Error deleting B2 file {file_name}")
             raise
 
     def delete_file_version(self, file_id: str, file_name: str) -> bool:
@@ -292,8 +382,8 @@ class B2Client:
             self.b2_api.delete_file_version(file_id, file_name)
             logger.info(f"Deleted file from B2: {file_name}")
             return True
-        except Exception as e:
-            logger.error(f"Error deleting file from B2: {e}", exc_info=True)
+        except Exception:
+            logger.exception(f"Error deleting file from B2: {file_name}")
             return False
 
     # ==================== File Uploads ====================
@@ -302,7 +392,7 @@ class B2Client:
         self,
         local_file_path: str,
         remote_file_name: str,
-        metadata: Optional[dict[str, str]] = None,
+        metadata: dict[str, str] | None = None,
         max_retries: int = DEFAULT_MAX_UPLOAD_RETRIES,
         retry_delay: int = DEFAULT_RETRY_DELAY_SECONDS,
     ) -> dict[str, Any]:
@@ -315,7 +405,8 @@ class B2Client:
             local_file_path: Absolute path to the file on disk
             remote_file_name: Destination path inside the bucket
             metadata: Optional file_info dict stored alongside the object
-            max_retries: Maximum number of upload attempts (default: 3)
+            max_retries: Maximum number of upload attempts (default: 3).
+                Pass 1 where a caller is waiting, such as a web request.
             retry_delay: Seconds to wait between retries, doubled after
                 each failed attempt (default: 10)
 
@@ -325,12 +416,11 @@ class B2Client:
 
         Raises:
             FileNotFoundError: If local file doesn't exist
-            Exception: If upload fails after all retries
+            RuntimeError: If upload fails after all retries
         """
         if not os.path.exists(local_file_path):
             raise FileNotFoundError(f"Local file not found: {local_file_path}")
 
-        file_size = os.path.getsize(local_file_path)
         file_info = metadata or {}
         last_exception = None
         upload_bucket = self._create_upload_bucket()
@@ -360,7 +450,7 @@ class B2Client:
                     "file_id": file_version.id_,
                 }
 
-            except RuntimeError as e:
+            except Exception as e:
                 if "cannot schedule new futures" in str(e):
                     logger.warning(
                         f"Interpreter shutting down, aborting upload retries: {e}"
@@ -375,24 +465,93 @@ class B2Client:
                     time.sleep(retry_delay)
                     retry_delay *= 2
 
-            except Exception as e:
-                last_exception = e
-                logger.error(
-                    f"Error uploading file to B2 (attempt {attempt}/{max_retries}): {e}"
-                )
-                if attempt < max_retries:
-                    logger.info(f"Retrying in {retry_delay} seconds...")
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-
-        raise Exception(
+        raise RuntimeError(
             f"Failed to upload file to B2 after {max_retries} attempts: "
             f"{last_exception}"
         ) from last_exception
 
+    # ==================== Chunked (large-file) Uploads ====================
+    #
+    # For data that arrives in pieces, such as a browser upload relayed one
+    # request at a time. These go through ``B2Session`` on the shared client
+    # rather than the SDK's upload manager: every part takes its upload URL
+    # out of the pool for the duration of the call, so concurrent requests
+    # never share a token.
+
+    def start_large_upload(
+        self,
+        remote_file_name: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
+        """
+        Start a chunked upload to the default bucket.
+
+        Send the data with `upload_large_part`, then call
+        `finish_large_upload`, or `cancel_large_upload` to give up. B2
+        needs at least two parts, and at least 5 MB in each but the last.
+
+        Args:
+            remote_file_name: Destination path inside the bucket
+            metadata: Optional file_info dict stored alongside the object
+
+        Returns:
+            File ID to pass to the other chunked-upload methods
+        """
+        response = self.b2_api.session.start_large_file(
+            self.bucket.id_,
+            remote_file_name,
+            "b2/x-auto",
+            metadata or {},
+        )
+        return response["fileId"]
+
+    def upload_large_part(self, file_id: str, part_number: int, data: bytes) -> str:
+        """Upload one part (1-based) of a chunked upload and return its SHA-1."""
+        sha1 = hashlib.sha1(data).hexdigest()
+        self.b2_api.session.upload_part(
+            file_id,
+            part_number,
+            len(data),
+            sha1,
+            io.BytesIO(data),
+        )
+        return sha1
+
+    def finish_large_upload(
+        self, file_id: str, part_sha1_array: list[str]
+    ) -> dict[str, Any]:
+        """
+        Assemble the uploaded parts into the final file.
+
+        Args:
+            file_id: File ID from `start_large_upload`
+            part_sha1_array: SHA-1 of every part, in part order
+
+        Returns:
+            Dict with keys: file_name, file_path (b2:// URI), file_size,
+            file_id
+        """
+        response = self.b2_api.session.finish_large_file(file_id, part_sha1_array)
+        self.b2_api.account_info.clear_large_file_upload_urls(file_id)
+        b2_path = build_b2_uri(self.bucket_name, response["fileName"])
+        logger.info(
+            f"Finished B2 large upload: {b2_path} ({response['contentLength']} bytes)"
+        )
+        return {
+            "file_name": response["fileName"],
+            "file_path": b2_path,
+            "file_size": response["contentLength"],
+            "file_id": response["fileId"],
+        }
+
+    def cancel_large_upload(self, file_id: str) -> None:
+        """Abandon a chunked upload, discarding the parts already in B2."""
+        self.b2_api.session.cancel_large_file(file_id)
+        self.b2_api.account_info.clear_large_file_upload_urls(file_id)
+
     # ==================== File Downloads ====================
 
-    def download_to_path(self, file_path: str, local_path: str) -> str:
+    def download_file(self, file_path: str, local_path: str) -> str:
         """
         Download a file from B2 to a specific local path.
 
@@ -438,16 +597,16 @@ class B2Client:
         os.close(fd)
 
         try:
-            self.download_to_path(file_path, temp_path)
+            self.download_file(file_path, temp_path)
             return temp_path
-        except Exception as e:
+        except Exception:
             # Clean up temp file on failure
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-            logger.error(f"Error downloading from B2: {e}", exc_info=True)
+            logger.exception("Error downloading from B2")
             raise
 
-    def download_bytes(self, file_path: str) -> bytes:
+    def download_file_bytes(self, file_path: str) -> bytes:
         """
         Download a file from B2 and return its content as bytes.
 

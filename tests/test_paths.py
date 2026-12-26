@@ -8,7 +8,7 @@ from b2lib.paths import (
 
 class TestIsB2Path:
     def test_b2_uri(self):
-        assert is_b2_path("b2://autovod1/downloads/1/video.mp4") is True
+        assert is_b2_path("b2://example/downloads/1/video.mp4") is True
 
     def test_relative_key(self):
         assert is_b2_path("downloads/1/video.mp4") is False
@@ -20,14 +20,14 @@ class TestIsB2Path:
 class TestBuildB2Uri:
     def test_basic(self):
         assert (
-            build_b2_uri("autovod1", "downloads/1/video.mp4")
-            == "b2://autovod1/downloads/1/video.mp4"
+            build_b2_uri("example", "downloads/1/video.mp4")
+            == "b2://example/downloads/1/video.mp4"
         )
 
     def test_strips_leading_slash_from_key(self):
         assert (
-            build_b2_uri("autovod1", "/downloads/1/video.mp4")
-            == "b2://autovod1/downloads/1/video.mp4"
+            build_b2_uri("example", "/downloads/1/video.mp4")
+            == "b2://example/downloads/1/video.mp4"
         )
 
     def test_roundtrip(self):
@@ -39,35 +39,35 @@ class TestBuildB2Uri:
 class TestStripB2Prefix:
     def test_matching_bucket(self):
         assert (
-            strip_b2_prefix("b2://autovod1/downloads/1/video.mp4", "autovod1")
+            strip_b2_prefix("b2://example/downloads/1/video.mp4", "example")
             == "downloads/1/video.mp4"
         )
 
     def test_different_bucket(self):
         assert (
-            strip_b2_prefix("b2://other-bucket/downloads/1/video.mp4", "autovod1")
+            strip_b2_prefix("b2://other-bucket/downloads/1/video.mp4", "example")
             == "downloads/1/video.mp4"
         )
 
     def test_relative_key_passthrough(self):
         assert (
-            strip_b2_prefix("downloads/1/video.mp4", "autovod1")
+            strip_b2_prefix("downloads/1/video.mp4", "example")
             == "downloads/1/video.mp4"
         )
 
     def test_bucket_only_uri(self):
         # No key after the bucket: returned unchanged
-        assert strip_b2_prefix("b2://autovod1", "other") == "b2://autovod1"
+        assert strip_b2_prefix("b2://example", "other") == "b2://example"
 
 
 class TestExtractB2Bucket:
     def test_basic(self):
-        assert (
-            extract_b2_bucket("b2://autovod1/downloads/1/video.mp4") == "autovod1"
-        )
+        assert extract_b2_bucket("b2://example/downloads/1/video.mp4") == "example"
 
     def test_hyphenated_bucket(self):
-        assert extract_b2_bucket("b2://autovod-prod/clips/1/c.mp4") == "autovod-prod"
+        assert (
+            extract_b2_bucket("b2://example-archive/clips/1/c.mp4") == "example-archive"
+        )
 
     def test_local_path(self):
         assert extract_b2_bucket("storage/vods/1/video.mp4") is None
